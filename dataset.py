@@ -201,7 +201,6 @@ class BCIDataset(Dataset):
         # Augmentation pipeline
         self.sr = SRSegment(n_segments=4)
         self.freq_mask = RandomWindowSuppression(mask_prob=0.15)
-        self.channel_drop = ChannelDropout(p=0.1)
         self.gaussian_noise = GaussianNoise(p=0.15, std=0.03)
         self.temporal_shift = TemporalShift(p=0.1, max_shift=40)
         self.channel_perm = ChannelPermutation(p=0.1)
@@ -300,7 +299,43 @@ def load_bci_iva_dataset(fmin=0.5, fmax=100.0):
     return X, y, meta
 
 
-def prepare_pretrain_data(X, y, meta, align='none'):
+def within_val_global_mask(X, y, meta, subjects, val_frac=0.2, seed=42,
+                             n_test_sessions=1):
+    """Global boolean mask of the trials that fine-tuning will hold out as
+    validation (session-1 stratified split, per subject).
+
+    Used to EXCLUDE exactly those trials from the cross-subject pretraining
+    pool: otherwise the transfer protocol validates on trials the pretrained
+    model already trained on. The mask reproduces `prepare_subject_data`'s
+    split bit-for-bit (same seed/val_frac/session rule), so pretrain and
+    fine-tune can never disagree about which trials are validation.
+    """
+    mask = np.zeros(len(y), dtype=bool)
+    for subject in subjects:
+        subject_idx = meta['subject'].values == subject
+        subj_sessions = meta.loc[subject_idx, 'session'].values
+        sessions_sorted = sorted(np.unique(subj_sessions))
+        assert len(sessions_sorted) > n_test_sessions, \
+            f"Subject {subject}: need > {n_test_sessions} sessions, got {sessions_sorted}"
+        train_sessions = sessions_sorted[:-n_test_sessions]
+        tr_mask = np.isin(subj_sessions, train_sessions)
+        y_trn = y[subject_idx][tr_mask]
+        tr_idx, va_idx = _stratified_split(y_trn, val_frac, seed)
+        g_trn = np.where(subject_idx)[0][tr_mask]
+        mask[g_trn[va_idx]] = True
+    return mask
+
+
+def _assert_split_disjoint(name, g_train, g_val, g_test):
+    """Trial-index disjointness: no trial may appear in two splits. Raises."""
+    g_train, g_val, g_test = map(lambda a: np.asarray(a), (g_train, g_val, g_test))
+    assert len(g_train) and len(g_val) and len(g_test), f"{name}: empty split"
+    assert len(np.intersect1d(g_train, g_val)) == 0, f"{name}: train/val overlap"
+    assert len(np.intersect1d(g_train, g_test)) == 0, f"{name}: train/test overlap"
+    assert len(np.intersect1d(g_val, g_test)) == 0, f"{name}: val/test overlap"
+
+
+def prepare_pretrain_data(X, y, meta, align='none', exclude_mask=None):
     """
     Prepare cross-subject pre-training data.
     Uses session 1 from ALL subjects. NO data leakage because session 2 is held out.
@@ -310,15 +345,28 @@ def prepare_pretrain_data(X, y, meta, align='none'):
     transform ('ea'/'ra' per subject, 'none' = identity), then a global scalar
     z-score. The ONLY factor that differs across alignment conditions is the
     whitening transform itself.
+
+    exclude_mask: optional global boolean mask (e.g. from
+    `within_val_global_mask`) of trials to drop from the pool BEFORE whitening.
+    The transfer protocol uses it to keep fine-tuning validation trials out of
+    pretraining.
     """
     sessions = meta['session'].values
     s1 = sorted(np.unique(sessions))[0]
     session_1_mask = sessions == s1
-    X_pretrain = X[session_1_mask][:, :, :1000].copy().astype(np.float32)
+    if exclude_mask is not None:
+        exclude_mask = np.asarray(exclude_mask, dtype=bool)
+        assert len(exclude_mask) == len(y), "exclude_mask length mismatch"
+        assert not np.any(exclude_mask & ~session_1_mask), \
+            "exclude_mask must only cover session-1 trials"
+        keep = session_1_mask & ~exclude_mask
+    else:
+        keep = session_1_mask
+    X_pretrain = X[keep][:, :, :1000].copy().astype(np.float32)
     X_pretrain = _per_trial_standardize(X_pretrain)
-    y_pretrain = y[session_1_mask].copy()
+    y_pretrain = y[keep].copy()
 
-    subj_p = meta['subject'].values[session_1_mask]
+    subj_p = meta['subject'].values[keep]
     if align in ('ea', 'ra'):
         for s in np.unique(subj_p):
             m = subj_p == s
@@ -447,6 +495,7 @@ def prepare_subject_data(X, y, meta, subject, val_frac=0.2, seed=42, align='none
 
     train_sessions = sessions_sorted[:-n_test_sessions]
     test_sessions = sessions_sorted[-n_test_sessions:]
+    assert len(set(train_sessions) & set(test_sessions)) == 0  # sessions never pooled
     tr_mask = np.isin(subj_sessions, train_sessions)
     te_mask = np.isin(subj_sessions, test_sessions)
     X_trn, y_trn = X_subject[tr_mask], y_subject[tr_mask]
@@ -455,6 +504,11 @@ def prepare_subject_data(X, y, meta, subject, val_frac=0.2, seed=42, align='none
     tr_idx, va_idx = _stratified_split(y_trn, val_frac, seed)
     X_train, y_train = X_trn[tr_idx], y_trn[tr_idx]
     X_val, y_val = X_trn[va_idx], y_trn[va_idx]
+
+    # Trial-index disjointness (global trial ids): the [no-leakage] guarantee.
+    _g = np.where(subject_idx)[0]
+    _assert_split_disjoint(f"subject {subject}", _g[tr_mask][tr_idx],
+                           _g[tr_mask][va_idx], _g[te_mask])
 
     if align in ('ea', 'ra'):
         Wtr = _whitener(X_train, align)            # train ref from train only
@@ -511,6 +565,11 @@ def prepare_subject_data_cv(X, y, meta, subject, n_splits=5, fold=0, val_frac=0.
     X_train, y_train = Xs[tr_full[rel_tr]], ytf[rel_tr]
     X_val, y_val = Xs[tr_full[rel_va]], ytf[rel_va]
 
+    # Trial-index disjointness (global trial ids).
+    _g = np.where(subject_idx)[0]
+    _assert_split_disjoint(f"subject {subject} fold {fold}", _g[tr_full[rel_tr]],
+                           _g[tr_full[rel_va]], _g[te])
+
     if align in ('ea', 'ra'):
         Wtr = _whitener(X_train, align)
         X_train, X_val = _ea_apply(X_train, Wtr), _ea_apply(X_val, Wtr)
@@ -535,7 +594,8 @@ def prepare_subject_data_cv(X, y, meta, subject, n_splits=5, fold=0, val_frac=0.
     return X_train, X_val, X_te, y_train, y_val, y_test
 
 
-def prepare_loso_data(X, y, meta, test_subject, val_frac=0.1, seed=42, align='none'):
+def prepare_loso_data(X, y, meta, test_subject, val_frac=0.1, seed=42, align='none',
+                      val_subject=None):
     """
     Leave-one-subject-out (cross-subject) split, leak-free:
 
@@ -543,6 +603,12 @@ def prepare_loso_data(X, y, meta, test_subject, val_frac=0.1, seed=42, align='no
                     stratified split (val_frac held out for model selection)
       test        = all trials (both sessions) of the held-out subject
                     (evaluated exactly once)
+
+    val_subject: optional source-subject id to validate on INSTEAD of the random
+    pooled split (more faithful cross-subject model selection: validation then
+    measures generalisation to an unseen subject, not to held-out trials of
+    seen subjects). Must differ from test_subject. Default None keeps the
+    historical random-split behaviour used for all published numbers.
 
     Unified preprocessing across alignment arms: per-trial channel-wise
     standardization first (label-free, no cross-set statistics), then per-SUBJECT
@@ -554,6 +620,9 @@ def prepare_loso_data(X, y, meta, test_subject, val_frac=0.1, seed=42, align='no
     Returns (X_train, X_val, X_test, y_train, y_val, y_test).
     """
     subj = meta['subject'].values
+    if val_subject is not None:
+        assert val_subject != test_subject, "val_subject must differ from test_subject"
+        assert val_subject in subj, f"val_subject {val_subject} not in data"
     Xa = _per_trial_standardize(X[:, :, :1000])   # common step 1: label-free per-trial standardization
     train_mask = subj != test_subject
     test_mask = subj == test_subject
@@ -574,9 +643,21 @@ def prepare_loso_data(X, y, meta, test_subject, val_frac=0.1, seed=42, align='no
     y_pool = y[train_mask].copy()
     y_test = y[test_mask].copy()
 
-    tr_idx, va_idx = _stratified_split(y_pool, val_frac, seed)
-    X_train, y_train = X_pool[tr_idx], y_pool[tr_idx]
-    X_val, y_val = X_pool[va_idx], y_pool[va_idx]
+    g_pool = np.where(train_mask)[0]
+    g_test = np.where(test_mask)[0]
+    if val_subject is None:
+        tr_idx, va_idx = _stratified_split(y_pool, val_frac, seed)
+        X_train, y_train = X_pool[tr_idx], y_pool[tr_idx]
+        X_val, y_val = X_pool[va_idx], y_pool[va_idx]
+        _assert_split_disjoint(f"LOSO test_subject={test_subject}",
+                               g_pool[tr_idx], g_pool[va_idx], g_test)
+    else:
+        va_mask_pool = subj[train_mask] == val_subject
+        tr_mask_pool = ~va_mask_pool
+        X_train, y_train = X_pool[tr_mask_pool], y_pool[tr_mask_pool]
+        X_val, y_val = X_pool[va_mask_pool], y_pool[va_mask_pool]
+        _assert_split_disjoint(f"LOSO test_subject={test_subject}",
+                               g_pool[tr_mask_pool], g_pool[va_mask_pool], g_test)
 
     others = sorted(int(s) for s in np.unique(subj[train_mask]))
     print(f"    [no-leakage] LOSO test_subject={test_subject}: train={len(y_train)} "

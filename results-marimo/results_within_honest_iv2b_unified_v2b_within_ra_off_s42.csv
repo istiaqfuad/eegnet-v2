@@ -1,0 +1,10 @@
+subject,test_acc,model
+1,0.7375,UnifiedEEGNet
+2,0.6107142857142858,UnifiedEEGNet
+3,0.7875,UnifiedEEGNet
+4,0.953125,UnifiedEEGNet
+5,0.9875,UnifiedEEGNet
+6,0.846875,UnifiedEEGNet
+7,0.9,UnifiedEEGNet
+8,0.934375,UnifiedEEGNet
+9,0.865625,UnifiedEEGNet

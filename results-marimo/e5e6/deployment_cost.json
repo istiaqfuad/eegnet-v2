@@ -1,0 +1,48 @@
+{
+ "config": {
+  "n_classes": 4,
+  "n_channels": 22,
+  "n_time": 1000,
+  "tta_steps": 5,
+  "n_trials_target_session": 576
+ },
+ "params": {
+  "total_params": 34132,
+  "bn_affine_adapted": 176
+ },
+ "flops": {
+  "flops_per_trial": 27796800,
+  "method": "torch.profiler"
+ },
+ "latency_single_gpu": {
+  "median_ms": 0.23727500047243666,
+  "mean_ms": 0.334483919905324,
+  "batch": 1
+ },
+ "latency_single_cpu": {
+  "median_ms": 1.0427874999550113,
+  "mean_ms": 1.7258578200380725,
+  "batch": 1
+ },
+ "latency_batch64_gpu": {
+  "median_ms": 0.40836000016497565,
+  "mean_ms": 0.53993736000848,
+  "batch": 64
+ },
+ "latency_batch64_cpu": {
+  "median_ms": 91.46962100021483,
+  "mean_ms": 86.00075984006253,
+  "batch": 64
+ },
+ "latency_session_gpu": {
+  "median_ms": 4.88128200004212,
+  "mean_ms": 4.2928268001560355,
+  "batch": 576
+ },
+ "adaptation": {
+  "steps": 5,
+  "wall_clock_s": 0.6255691260003005,
+  "per_trial_ms": 1.0860575104171883,
+  "peak_gpu_mem_mb": 163.29728
+ }
+}

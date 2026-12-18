@@ -1,0 +1,395 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+% The preceding line is only needed to identify funding in the first footnote. If that is unneeded, please comment it out.
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{etoolbox}
+\usepackage{balance}
+\apptocmd{\thebibliography}{\fontsize{6.0}{6.9}\selectfont\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}{}{}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue,breaklinks=true]{hyperref}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{2pt}
+\graphicspath{{figs/}}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{Source-Free Information-Maximization Test-Time Adaptation for
+Motor-Imagery EEG Decoding}
+
+% \author{\IEEEauthorblockN{1\textsuperscript{st} Given Name Surname}
+% \IEEEauthorblockA{\textit{dept. name of organization} \\
+% \textit{name of organization}\\
+% City, Country \\
+% email address or ORCID}
+% \and
+% \IEEEauthorblockN{2\textsuperscript{nd} Given Name Surname}
+% \IEEEauthorblockA{\textit{dept. name of organization} \\
+% \textit{name of organization}\\
+% City, Country \\
+% email address or ORCID}
+% \and
+% \IEEEauthorblockN{3\textsuperscript{rd} Given Name Surname}
+% \IEEEauthorblockA{\textit{dept. name of organization} \\
+% \textit{name of organization}\\
+% City, Country \\
+% email address or ORCID} }
+
+\maketitle
+
+\begin{abstract}Motor-imagery brain-computer interfaces often perform worse when a decoder is used with a new subject or recording session. The current solution is source calibration with labels from the new user, which is time-consuming, and also needs to be re-done every time the cap is re-mounted. This paper considers a label-free alternative assembled from established parts. Each recording is whitened by label-free covariance alignment and then decoded by an ultra-compact (34k-parameter), EEGNet-style decoder. The entire decoder is adapted at test-time by only fine-tuning 176 batch normalization parameters with SHOT’s information-maximization objective on the new person’s unlabelled trials: we do not use source data or labels. On the BCI Competition IV-2a dataset, our method achieves 68.1\% cross-subject accuracy without task labels. Understanding the result is more interesting than the number itself. Simply re-computing normalization statistics alone restores a large part of the test-time accuracy gain. Using entropy minimization alone causes the predictions of the model to collapse onto a single output, while the model’s diversity term prevents that collapse. We identify the limits of the recipe; covariance alignment is not useful for a minimal montage setup, and it is not capable of fixing mistakes already made on certain persons. Adaptation of our system is offline, requires one stored, unlabeled session, fits within under 1 second, and results in an adapted decoder capable of inferring approximately one trial per millisecond on CPU.
+\end{abstract}
+
+\begin{IEEEkeywords}
+motor imagery (MI), brain-computer interface (BCI), test-time adaptation, source-free domain adaptation, Riemannian alignment, EEGNet
+\end{IEEEkeywords}
+
+\section{Introduction}
+Motor-imagery (MI) electroencephalography (EEG) allows a user to steer a brain-computer interface (BCI) by imaging limb movements. However this spatial covariance of sensor signals drifts across subjects and sessions\cite{he2019transfer}, leading to poor generalization for a decoder trained on one population to new users. The common recourse is a process termed calibration, which is slow and must be repeated every time the cap is remounted\cite{lotte2018calibration}. Recent research bridges the cross-subject gap, but typically at the expense of additional requirements. Supervised domain adaptation (RMETNet\cite{zhao2026rmetnet}) requires target-subject trials whilst the source model is still being trained, and multi-branch and transformer backbones\cite{zhao2024ctnet,chowdhury2023enhancing} usually exceed the budget. Even the family of label-free test-time adaptation works on the assumption of ensembling or multiple passes\cite{li2023t,wimpff2024,li2025spdim}.
+
+We ask how much progress can a small amount of budget make in closing the cross-subject gap when there are no source trials available and no labels for the target subjects. Fig.~\ref{fig:pipeline} describes this scenario with two components connected in series. The first part relies on a known tool from domain transfer, covariance alignment\cite{he2019transfer,zanini2018riemannian}. 
+We just use this as a preprocessing step and do not claim it as new. 
+The second part is test-time adaptation where we adapt SHOT's\cite{liang2020we} objective function to the target subject using the unlabeled data, and update the batch-normalization layer's affine parameters on the very compact 34k model-176 individual parameters. One term in the loss encourages confident predictions, another ensures prediction uncertainty for the current batch across classes. Without this latter term, it leads to an entropy-only adaptation (Tent\cite{wang2020tent}) collapse for hard subjects.
+
+Our contributions are:
+\begin{itemize}
+\item \textbf{A simple label-free recipe:} Per-subject covariance alignment, a 34k-parameter backbone, and test-time adaptation restricted to the 176 batch-normalization affine parameters: five gradient steps, one forward model, no source data, no target labels. We evaluate it on the session-holdout and leave-one-subject-out (LOSO) protocols of BCI Competition IV-2a and replicate on IV-2b.
+\item \textbf{An account of which part does what:} Everything runs under one shared preprocessing pipeline, so the effects of alignment and adaptation can be separated. Both close part of the gap, and the two parts overlap. A statistics-reset control attributes much of the adaptation gain to re-estimated normalization statistics. A per-step analysis then shows why entropy minimization alone collapses onto one class while the diversity term does not.
+\item \textbf{A map of the boundaries:} The test-time correction transfers across montages and channel counts. The alignment front end does not survive a 3-channel montage. Hard subjects are not rescued, and adaptation is offline and transductive. We also measure the deployment cost: about a millisecond per trial on CPU, and under a second to adapt to a stored session.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{Compact and deep MI architectures}
+EEGNet \cite{lawhern2016eegnet} set the compact template with a temporal convolution followed by a depthwise spatial convolution. Most later work traded size for accuracy. CTNet \cite{zhao2024ctnet} and EEG Conformer \cite{song2022eeg} add transformer encoders, MSCARNet \cite{zhou2024multi} combines multi-scale attention with Riemannian features, EEGNet Fusion V2 \cite{chowdhury2023enhancing} uses a five-branch design, and HA-FuseNet \cite{zhu2025study} is a CNN-LSTM hybrid. RMETNet \cite{zhao2026rmetnet} reaches 0.198M parameters with multi-scale Riemannian features. These models are accurate but not small. We keep a 34k backbone and place the study at test time.
+
+\subsection{Covariance alignment and Riemannian transfer}
+Covariance alignment is a well-established, label-free lever for cross-subject transfer. Euclidean Alignment (EA) \cite{he2019transfer} whitens each recording by the arithmetic mean of its trial covariances. Riemannian alignment (RA) instead works on the SPD manifold, using the Fr\'echet mean of shrunk covariances, an idea introduced for motor imagery by Zanini et al.\ \cite{zanini2018riemannian}. We use both as front ends, as does recent alignment-based cross-dataset work \cite{chen2025afpm}. The supervised counterpart of these methods is common spatial patterns \cite{ramoser2000csp}, and the calibration-reduction literature \cite{lotte2018calibration} frames the underlying problem.
+
+\subsection{Test-time and source-free adaptation}
+\looseness=-1 The generic TTA methods come from vision. Tent \cite{wang2020tent} adapts the BN affine parameters by entropy minimization, and SHOT \cite{liang2020we} adds a marginal-entropy term on top. AdaBN \cite{li2016adabn} showed years ago that re-estimating BN statistics alone corrects much of a covariate shift, something we test directly with a control arm in Section~\ref{sec:abl}. EATA \cite{niu2022eata} analyzes the collapse that entropy-only objectives can cause. Our loss \eqref{eq:im} is SHOT's, and we claim no novelty for it or for BN-affine adaptation. The contribution lies in the combination: a compact, alignment-first regime for MI-EEG, together with a per-step visualization of the collapse.
+
+\looseness=-1 The EEG-specific methods form the comparison set. T-TIME \cite{li2023t} updates an ensemble of classifiers online, and Wimpff et al.\ \cite{wimpff2024} apply entropy-based online TTA to cross-subject streams. SPDIM \cite{li2025spdim} adapts a single SPD-manifold parameter per target domain. BFT \cite{li2026backpropagation} avoids gradients altogether by aggregating predictions from several test-time transformations. T-TIME and BFT report on IV-2a under cross-validation rather than session-holdout splits, so their numbers are not directly comparable to ours. Table~\ref{tab:assumptions} summarizes what each method adapts and what it assumes. In parameter count, ours is the smallest gradient-based budget among the deep-network methods (SPDIM adapts one manifold parameter, but on a Riemannian-feature pipeline; BFT adapts nothing and pays with multiple forward passes instead). In data access, ours is weaker than the online methods, since the adaptation is offline and transductive.
+
+\begin{table}[t]
+\caption{Method-assumption comparison in the EEG TTA literature. ``Online'' = adapts as trials stream in; ours is offline/transductive.}
+\label{tab:assumptions}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.1}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method} & \textbf{Alignment} & \textbf{Objective} & \textbf{Adapted params} & \textbf{Online} \\
+\midrule
+Tent \cite{wang2020tent} & -- & entropy min. & BN affine & batch \\
+AdaBN \cite{li2016adabn} & -- & none (stats only) & BN statistics & no \\
+SHOT \cite{liang2020we} & -- & information max. & head + bottleneck & no \\
+T-TIME \cite{li2023t} & aligned init & cond.\ ent.\ + marginal reg. & ensemble & \textbf{yes} \\
+RA-EMA \cite{wimpff2024} & preprocessing & entropy-based & model params & \textbf{yes} \\
+SPDIM \cite{li2025spdim} & SPD manifold & information max. & 1 manifold param & no \\
+BFT \cite{li2026backpropagation} & -- & rank-weighted aggregation & none (fwd-only) & capable \\
+\textbf{Ours} & \textbf{EA/RA per subject} & \textbf{IM (SHOT loss)} & \textbf{BN affine (176)} & \textbf{no (offline)} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Method}
+The pipeline in Fig.~\ref{fig:pipeline} runs in three stages. Each trial is first whitened by label-free covariance alignment, then decoded by the UnifiedEEGNet backbone. At test time, the backbone is adapted on the target subject without any access to the source data.
+
+
+
+
+
+
+
+
+
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.72\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  >={Stealth[length=2.2mm]},
+  inp/.style   ={rounded corners=3pt, draw=black!55, fill=black!4, align=center,
+                 inner sep=3pt, text width=3.7cm, minimum height=0.95cm},
+  algn/.style  ={rounded corners=3pt, draw=blue!60!black, fill=blue!8, align=center,
+                 inner sep=3pt, text width=3.7cm, minimum height=0.95cm},
+  conv/.style  ={rounded corners=2pt, draw=blue!55!black, fill=blue!12, align=center,
+                 inner sep=2.5pt, text width=3.3cm, minimum height=0.8cm, font=\scriptsize},
+  spat/.style  ={conv, draw=teal!55!black, fill=teal!14},
+  pool/.style  ={conv, draw=black!45, fill=black!6},
+  fc/.style    ={conv, draw=purple!60!black, fill=purple!9},
+  bn/.style    ={rounded corners=1.5pt, draw=red!70!black, fill=red!14,
+                 align=center, inner sep=1.6pt, minimum height=0.62cm,
+                 text width=1.65cm, font=\tiny},
+  pred/.style  ={rounded corners=2pt, draw=red!60!black, fill=red!9, align=center,
+                 inner sep=3pt, text width=3.7cm, minimum height=0.9cm, font=\scriptsize},
+  tta/.style   ={rounded corners=4pt, draw=red!70!black, fill=red!6, line width=1.1pt,
+                 align=center, inner sep=4pt, font=\scriptsize},
+  imbox/.style ={rounded corners=2pt, draw=red!45!black, fill=white,
+                 align=center, inner sep=3pt, font=\scriptsize},
+  imlink/.style={->, line width=0.7pt, draw=red!60!black},
+  flow/.style  ={->, line width=1.0pt, draw=black!78},
+  sub/.style   ={->, line width=0.7pt, draw=black!60},
+  tap/.style   ={->, line width=0.7pt, draw=red!70!black, dashed},
+  shp/.style   ={font=\tiny, text=black!55},
+  lbl/.style   ={font=\scriptsize\itshape, text=black!60, inner sep=1.5pt},
+  s2cap/.style ={font=\scriptsize\bfseries},
+]
+% ===== LEFT TRACK: input -> alignment -> first half of backbone (flows down) =====
+\node[inp] (x) {\textbf{EEG trial}\ \ $X\!\in\!\mathbb{R}^{22\times1000}$\\
+  {\tiny 22 ch, 4\,s @\,250\,Hz, 0.5--100\,Hz}};
+\node[algn, below=0.45cm of x] (al) {\textbf{Covariance alignment}\\
+  {\scriptsize EA / RA (OAS),\ $X'\!=\!MX$;\ cov$\,\to\,$I, label-free}};
+\node[conv, below=0.6cm of al] (l1) {\textbf{Temporal conv}\ \ $1{\to}8$,\ $k{=}1{\times}64$};
+\node[spat, below=0.34cm of l1] (l2) {\textbf{Depthwise spatial}\ \ $8{\to}16$,\ $k{=}22{\times}1$, g8};
+\node[pool, below=0.34cm of l2] (l3) {avg-pool $1{\times}4$\ \ $+$\ drop .35};
+\node[conv, below=0.34cm of l3] (l4) {\textbf{Temporal conv}\ \ $16{\to}32$,\ $k{=}1{\times}16$};
+\node[pool, below=0.34cm of l4] (l5) {avg-pool $1{\times}8$\ \ $+$\ drop .35};
+% ===== RIGHT TRACK: second half of backbone -> output (flows up) =====
+\node[conv, right=8.6cm of l5] (r1) {\textbf{Temporal conv}\ \ $32{\to}32$,\ $k{=}1{\times}8$};
+\node[pool, above=0.34cm of r1] (r2) {avg-pool $1{\times}4$\ \ $+$\ drop .35};
+\node[pool, above=0.34cm of r2] (r3) {adaptive pool $1{\times}8$\ \ $+$\ flatten};
+\node[fc,   above=0.34cm of r3] (r4) {\textbf{FC} $256{\to}64$,\ GELU,\ drop .5};
+\node[fc,   above=0.34cm of r4] (r5) {\textbf{FC} $64{\to}4$};
+\node[pred, above=0.55cm of r5] (r6) {\textbf{soft-max}\ \ $p\!\in\![0,1]^{4}$\\
+  {\tiny LH / RH / feet / tongue}};
+% ----- tensor shapes: left of the left track, right of the right track -----
+\node[shp, anchor=east] at ([xshift=-4pt]l1.west) {$8{\times}22{\times}999$};
+\node[shp, anchor=east] at ([xshift=-4pt]l2.west) {$16{\times}1{\times}999$};
+\node[shp, anchor=east] at ([xshift=-4pt]l3.west) {$16{\times}1{\times}249$};
+\node[shp, anchor=east] at ([xshift=-4pt]l4.west) {$32{\times}1{\times}248$};
+\node[shp, anchor=east] at ([xshift=-4pt]l5.west) {$32{\times}1{\times}31$};
+\node[shp, anchor=west] at ([xshift=4pt]r1.east) {$32{\times}1{\times}30$};
+\node[shp, anchor=west] at ([xshift=4pt]r2.east) {$32{\times}1{\times}7$};
+\node[shp, anchor=west] at ([xshift=4pt]r3.east) {$256$};
+\node[shp, anchor=west] at ([xshift=4pt]r4.east) {$64$};
+\node[shp, anchor=west] at ([xshift=4pt]r5.east) {$4$};
+% ----- BN affine markers in the gutter (only test-time-adapted params) -----
+\node[bn, anchor=west] (bnA) at ([xshift=0.2cm]l1.east) {BN $\gamma,\beta$\,(8)};
+\node[bn, anchor=west] (bnB) at ([xshift=0.2cm]l2.east) {BN $\gamma,\beta$\,(16)};
+\node[bn, anchor=west] (bnC) at ([xshift=0.2cm]l4.east) {BN $\gamma,\beta$\,(32)};
+\node[bn, anchor=east] (bnD) at ([xshift=-0.2cm]r1.west) {BN $\gamma,\beta$\,(32)};
+\foreach \c/\b in {l1/bnA,l2/bnB,l4/bnC}
+  \draw[densely dotted, draw=red!70!black, line width=0.6pt] (\c.east)--(\b.west);
+\draw[densely dotted, draw=red!70!black, line width=0.6pt] (r1.west)--(bnD.east);
+% ===== IM-TTA module: connected panels inside one container =====
+\node[imbox, text width=3.2cm] (imBal) at ($(l1.east)!0.5!(r1.west)$)
+  {{\scriptsize\itshape $\lambda{=}1$: sharpen $+$ balance}};
+\node[imbox, text width=3.2cm, above=0.36cm of imBal] (imObj)
+  {{\scriptsize minimize over $\gamma,\beta$:}\\[2pt]
+   $\mathbb{E}_x[H(p)]-\lambda\,H(\mathbb{E}_x[p])$};
+\node[font=\footnotesize\bfseries, text=red!70!black, align=center, text width=3.2cm,
+      above=0.36cm of imObj] (imT) {IM-TTA};
+\node[imbox, text width=3.2cm, below=0.36cm of imBal] (imRec)
+  {{\scriptsize updates the 176 BN affine $\{\gamma,\beta\}$}};
+\node[imbox, text width=3.2cm, below=0.36cm of imRec] (imOpt)
+  {{\scriptsize Adam\,$\cdot$\,lr\,$10^{-3}$\,$\cdot$\,5 steps}};
+\draw[imlink] (imObj)--(imBal);
+\draw[imlink] (imBal)--(imRec);
+\draw[imlink] (imRec)--(imOpt);
+\coordinate (imtop) at (imBal.center |- bnA);
+\coordinate (imbot) at (imBal.center |- bnD);
+\begin{scope}[on background layer]
+  \node[draw=red!70!black, line width=1.0pt, rounded corners=4pt, fill=red!6,
+        fit=(imT)(imObj)(imBal)(imRec)(imOpt)(imtop)(imbot), inner xsep=5pt, inner ysep=5pt] (imBox) {};
+\end{scope}
+% dashed links: IM-TTA updates the BN affine parameters
+\foreach \b in {bnA,bnB,bnC} \draw[tap] (imBox.west |- \b) -- (\b.east);
+\draw[tap] (imBox.east |- bnD) -- (bnD.west);
+% the soft-max predictions p (target batch) feed the IM-TTA objective
+\draw[->, line width=0.8pt, draw=red!60!black, dashed]
+  (r6.west) to[out=205, in=35]
+  node[pos=0.55, font=\tiny, text=red!60!black, fill=white, inner sep=1pt]{predictions $p$}
+  ([yshift=1.0cm]imBox.east);
+% ----- flow arrows: down the left track, across, up the right track -----
+\draw[flow] (x)--(al)  node[midway,right,lbl]{per subject};
+\draw[flow] (al)--(l1) node[midway,right,lbl]{aligned $X'$};
+\foreach \a/\b in {l1/l2,l2/l3,l3/l4,l4/l5} \draw[sub] (\a)--(\b);
+\draw[flow] (l5.south) -- ++(0,-0.75) -| (r1.south)
+  node[pos=0.25,below,lbl]{feature maps};
+\foreach \a/\b in {r1/r2,r2/r3,r3/r4,r4/r5} \draw[sub] (\a)--(\b);
+\draw[flow] (r5)--(r6) node[midway,right,lbl]{logits};
+% ===== legend =====
+\node[anchor=north, font=\scriptsize] at ([yshift=-1.25cm]$(l5.south)!0.5!(r1.south)$)
+  {\textcolor{blue!55!black}{\rule{1.2ex}{1.2ex}}~conv\quad
+   \textcolor{teal!55!black}{\rule{1.2ex}{1.2ex}}~depthwise spatial\quad
+   \textcolor{black!45}{\rule{1.2ex}{1.2ex}}~pool\,/\,dropout\quad
+   \textcolor{purple!60!black}{\rule{1.2ex}{1.2ex}}~fully connected\quad
+   \textcolor{red!70!black}{\rule{1.2ex}{1.2ex}}~BN affine (adapted at test)};
+\end{tikzpicture}}
+\caption{The source-free pipeline. Left track: each trial is whitened by
+label-free covariance alignment (EA or RA), then passes through the first
+half of the 34{,}132-parameter backbone; the right track continues to the
+soft-max output. At test time, IM-TTA
+(centre) recomputes BN statistics on the target batch and updates only the
+$176$ BN affine parameters $\{\gamma,\beta\}$ (red) from the held-out
+subject's unlabelled trials, minimizing per-sample entropy while maximizing
+batch marginal entropy (SHOT's objective, $\lambda{=}1$),
+with all conv/FC weights frozen. Alignment and the backbone
+are fit on source subjects; only IM-TTA sees the target.}
+\label{fig:pipeline}
+\end{figure*}
+
+
+
+
+
+
+\subsection{Datasets and preprocessing}
+We use two datasets from MOABB \cite{jayaram2018moabb}. BCI Competition IV-2a \cite{tangermann2012review} contains 22 channels, 4 classes, 9 subjects, and 2 sessions. IV-2b \cite{tangermann2012review} contains 3 channels, 2 classes, 9 subjects, and 5 sessions. For each trial, we extract the 4\,s cue window sampled at 250\,Hz and apply a 0.5--100\,Hz band-pass filter, matching the broadband raw competition data. To ensure a fair alignment comparison, every condition follows the same preprocessing steps. We first standardize each channel within each trial without using labels. We then apply either no alignment, EA, or RA. Finally, we apply a global scalar z-score using statistics calculated only from the training data. Thus, the alignment method is the only factor that changes across conditions.
+
+\subsection{Covariance alignment}
+Covariance alignment reduces differences in signal scale and spatial structure across subjects or sessions. Each trial $X_n$ is whitened using a reference matrix $M$ as $X_n' = M X_n$. Euclidean Alignment (EA) builds this reference from the arithmetic mean of the trial covariance matrices. Riemannian/Centroid Alignment (RA) instead uses their geometric (Fr\'echet) mean after OAS shrinkage \cite{chen2010shrinkage}, which accounts for the geometry of symmetric positive-definite matrices. Both methods transform the mean covariance toward the identity matrix. No labels are used to estimate the reference. In cross-subject experiments, it is estimated separately for each subject. In within-subject experiments, it is estimated from the training split, while the test session uses its own reference.
+
+\subsection{UnifiedEEGNet backbone}
+The backbone is a compact EEGNet-style CNN with 34{,}132 parameters on IV-2a: a temporal convolution (8 filters, length 64), a depthwise spatial convolution over all channels, two separable-style convolution blocks with ELU, pooling and dropout, an adaptive pool, and a two-layer head. On whitened input the depthwise filters act as learned spatial filters, a CSP-like role. The network is kept small for the ${\sim}288$ trials/subject regime. Training uses AdamW with OneCycleLR, label smoothing, up to 500 epochs with early stopping on a stratified 80/20 validation split, and label-preserving augmentations (MixUp, segmentation-and-recombination, segment shuffling, temporal-window suppression, Gaussian noise, channel permutation, temporal shift). The test set is scored once.
+
+\subsection{Information-maximization test-time adaptation}
+Training on the aligned source subjects still leaves a residual gap, and it is largest on the hard subjects. In the LOSO setting the target subject's unlabelled trials are legitimately available, so we adapt transductively. The full unlabelled target session is seen before scoring, the adaptation runs offline, and target labels never enter the loop (the loader yields them, but the loss ignores them). Fully online adaptation is left as future work (Section~\ref{sec:disc}).
+
+The adaptation objective is SHOT's information-maximization loss \cite{liang2020we}, not a contribution of this paper. For each pass over the target's unlabelled trials the model minimizes
+\begin{equation}
+\mathcal{L}=\underbrace{\frac{1}{B}\sum_{i=1}^{B}H(p_i)}_{\text{conditional entropy}}
+-\;\lambda\,\underbrace{H\!\Big(\frac{1}{B}\sum_{i=1}^{B}p_i\Big)}_{\text{marginal entropy}},
+\label{eq:im}
+\end{equation}
+where $p_i=\mathrm{softmax}(f(x_i))$, $H(q)=-\sum_k q_k\log q_k$, and $\lambda$ weights the diversity term. The first term sharpens each prediction. The second maximizes the batch marginal entropy, which keeps the trials from drifting onto one class. That drift is exactly how plain entropy minimization ($\lambda=0$, i.e.\ Tent) fails on hard MI subjects. Our own contribution is the restriction of the adaptation. Only the BN affine parameters $(\gamma,\beta)$ are optimized, and the network runs in evaluation mode throughout (dropout disabled), with BN layers switched to target-batch statistics. The adaptation budget is exactly the BN affine inventory of the backbone: BN widths $8{+}16{+}32{+}32$ give $88$ $\gamma$ and $88$ $\beta$ values, i.e.\ 176 scalars, verified by a regression test that also asserts every non-BN parameter is bit-identical after adaptation. Adaptation costs five gradient steps over the target session with a single forward model and no ensembling: each step is one pass over the session in stored order with batch size $B{=}64$, and the marginal-entropy term is computed per batch.
+
+Restricting the adaptation to the BN affine parameters serves two purposes. First, with only a few hundred target trials, whole-network fine-tuning under an unsupervised loss would overfit. Second, $(\gamma,\beta)$ rescales and re-centres each feature channel without disturbing the filters, which matches the kind of shift that survives alignment. Switching BN to target batch statistics already removes much of the first- and second-order shift before any gradient is taken (quantified in Section~\ref{sec:abl}). The five steps then tune $(\gamma,\beta)$ under \eqref{eq:im}. BN affine parameters shift the logits wholesale, so 176 scalars are enough to move predictions strongly. That is also what makes the collapse possible: with the wrong objective, the same levers push every prediction onto a single class.
+
+\subsection{Evaluation protocol}
+The within-subject setting follows the official IV-2a session-holdout evaluation \cite{tangermann2012review} under two separated variants. \emph{Subject-dependent (protocol A):} train from scratch on the target subject's session~1 (stratified 80/20 train/validation), test on session~2. \emph{Transfer-assisted (protocol B):} pretrain across subjects on session~1 of all nine subjects, then fine-tune per subject on that subject's session~1, test on session~2; session~2 is never seen during training. Only protocol A is compared against subject-dependent literature. \emph{Cross-subject (LOSO):} following the MOABB convention, train on both sessions of the other eight subjects (stratified 10\% validation carve-out), test on both sessions of the held-out subject (576 trials on IV-2a). The held-out subject's alignment reference and IM-TTA are both computed from the target session, so three components read the target set before scoring (alignment reference, re-estimated BN statistics, and the adaptation itself; Section~\ref{sec:abl}). In the within-subject setting the aligned and TTA arms are likewise transductive: the session-2 whitening reference and the adaptation both read the held-out session before scoring, so the protocol-A/B numbers in Table~\ref{tab:main} carry the same caveat as the LOSO numbers. The test set is evaluated once on the validation-selected checkpoint, over three seeds (42, 1, 2) per configuration. Splits are disjoint by construction with exact stratification.
+
+\section{Experiments and Results}
+
+\begin{figure}[tb]
+\centerline{\includegraphics[width=0.97\columnwidth]{fig_collapse.pdf}}
+\caption{Class-collapse diagnostics (IV-2a LOSO, RA-aligned): predicted-class histograms over the 45 adaptation batch passes (every third pass shown), for S2 (hardest subject; left column) and S4 (mid-difficulty; right column), Tent (top row) versus IM-TTA (bottom row); panel titles give final accuracy. Tent concentrates predictions on one class on hard subjects, while the diversity term keeps the classes balanced and accuracy rises.}
+\label{fig:collapse}
+\end{figure}
+
+\begin{figure}[tb]
+\centerline{\includegraphics[width=0.97\columnwidth]{fig_ablation.pdf}}
+\caption{IV-2a LOSO ablation (error bars = run-to-run std): alignment $\times$ TTA objective. Tent helps only when unaligned; on aligned arms it is at or below no adaptation, while IM-TTA converts the same 176-parameter budget into a consistent gain.}
+\label{fig:ablation}
+\end{figure}
+
+
+\subsection{Main results: IV-2a}
+Table~\ref{tab:main} crosses the three alignment choices with the three adaptation settings on IV-2a LOSO, all under the shared normalization pipeline of Section~III-A. Alignment alone is the largest single lever, lifting accuracy from 60.3\% to 64.7--65.0\%. IM-TTA on the unaligned model adds 6.2 points, and the two combined reach 68.1--68.2\%, a total gain of 7.8. The gains overlap rather than add. Alignment removes the spatial-covariance component of the shift before training, IM-TTA corrects the residual at test time, and part of what each would fix alone is already fixed by the other. Within-subject results show the same structure: under protocol A, accuracy rises from 71.5\% (no alignment) to 74.3\% (RA) to 76.9\% (RA + IM-TTA); under protocol B, from 76.4\% to 80.1\% to 83.5\%. The 4.9--6.5-point protocol gap at every stage is the cross-subject pretraining bonus, which the taxonomy makes explicit instead of folding into a single number.
+
+\begin{table}[t]
+\caption{LOSO accuracy (\%): alignment $\times$ adaptation (mean $\pm$ std).}
+\label{tab:main}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Alignment} & \textbf{no TTA} & \textbf{Tent} & \textbf{IM-TTA} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{IV-2a}}\\
+None & 60.3\,$\pm$\,1.1 & 61.5\,$\pm$\,1.3 & 66.5\,$\pm$\,0.4 \\
+EA   & 65.0\,$\pm$\,1.3 & 64.1\,$\pm$\,0.7 & 68.2\,$\pm$\,1.2 \\
+RA   & 64.7\,$\pm$\,0.7 & 64.2\,$\pm$\,0.4 & \textbf{68.1\,$\pm$\,0.3} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{IV-2b}}\\
+None & 77.2\,$\pm$\,0.4 & 77.9\,$\pm$\,0.8 & \textbf{79.4\,$\pm$\,0.2} \\
+EA   & 76.4\,$\pm$\,0.1 & 77.0\,$\pm$\,0.4 & 79.0\,$\pm$\,0.3 \\
+RA   & 76.6\,$\pm$\,0.2 & 77.1\,$\pm$\,0.5 & \textbf{79.3\,$\pm$\,0.3} \\
+\bottomrule
+\end{tabular}
+\label{tab:iv2b}
+\end{table}
+
+\subsection{Cross-dataset validation: IV-2b}
+\looseness=-1 The lower block of Table~\ref{tab:main} repeats the study on IV-2b (3 channels, 2 classes, official 3/2 session split). IM-TTA gains 2.2--2.7 LOSO points on every alignment arm, replicating the cross-subject benefit on a different montage, channel count, and class count. Tent also helps here (+0.5--0.7, without collapsing; the binary case leaves less room for the runaway), but IM-TTA adds a further 1.5--2.2 points beyond it on every arm. Within-subject the method is neutral: 85.4/85.4/85.5\% for none/RA/RA+IM-TTA. The 2-class model simply sits at the ceiling that the small trial count permits. Alignment slightly hurts LOSO (77.2\% unaligned versus 76.4--76.6\% aligned). A plausible account: after the per-trial channel standardization shared by all arms, the dominant residual cue in the 3-bipolar montage is the between-channel correlation structure. Whitening a $3{\times}3$ correlation matrix consumes essentially all of the montage's spatial degrees of freedom, leaving the depthwise spatial filter nothing to re-form. With 22 channels there is enough spatial redundancy to recover discriminative projections after whitening; with three there is little to recover. We state this as a hypothesis consistent with the sign pattern, not a verified mechanism. On this dataset, then, the test-time step is the reliable lever, and the alignment front end can be dropped.
+
+\subsection{Comparison with the literature}
+\looseness=-1 Table~\ref{tab:sota2a} places these results next to recent methods on IV-2a, with comparator protocols annotated where the source states them. \looseness=-1 Under protocol A our 34k backbone reaches 76.9\%, below CTNet (82.5\%) and MSCARNet (82.7\%); CTNet is the closer comparison since its backbone is smaller still (25.7k), so the gap lies plausibly in the training recipe rather than size. The transfer-assisted 83.5\% is a stronger protocol, not like-for-like. Cross-subject, 68.1\% is source-free, label-free, and transductive: RMETNet (71.4\%) reads target statistics during source training, EEGNet Fusion V2 (74.3\%) spends a five-branch CNN, and HA-FuseNet (68.5\%) and SSTAF (68.3\%) do not fully state their protocols; we flag the gap and leave it at that. As a non-deep reference, unaligned tangent-space features \cite{barachant2012classification,congedo2017riemannian} with logistic regression reach 45.1\% under our splits; alignment is known to lift classical pipelines substantially \cite{he2019transfer}, so this is a pipeline-matched floor, not a literature claim. Against the source-free set the parameter profile is the differentiator (Table~\ref{tab:assumptions}): T-TIME adapts an ensemble, SPDIM a manifold parameter, BFT multiple forward passes; ours 176 scalars, one model.
+
+\begin{table}[t]
+\caption{IV-2a comparison (4-class, 22 channels, 9 subjects). Ours = RA alignment + IM-TTA under the two within-subject protocols of Sec.~III-E.}
+\label{tab:sota2a}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.1}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lccc@{}}
+\toprule
+\textbf{Method} & \textbf{Within-subj.\,(\%)} & \textbf{LOSO\,(\%)} & \textbf{Params} \\
+\midrule
+EEGNet \cite{lawhern2016eegnet} & $\sim$71$^{\mathrm{f}}$ & $\sim$51$^{\mathrm{f}}$ & 2.5k \\
+MSCARNet \cite{zhou2024multi} & 82.7 & 57.0 & $\approx$450k \\
+CTNet \cite{zhao2024ctnet} & 82.5 & 58.6 & 25.7k \\
+HA-FuseNet \cite{zhu2025study} & 77.9 & 68.5 & NR \\
+EEGNet Fusion V2 \cite{chowdhury2023enhancing} & -- & 74.3 & $\approx$240k \\
+RMETNet \cite{zhao2026rmetnet} & 80.8 & 71.4$^{\mathrm{b}}$ & 198k \\
+TFOC-Net \cite{habashi2025tfocnet} & -- & 66.0 & NR \\
+SSTAF \cite{muna2025sstaf} & -- & 68.3 & NR \\
+% Tangent+LR$^{\mathrm{c}}$ & -- & 45.1 & -- \\
+Ours & 83.5\,$\pm$\,1.1 & 68.1\,$\pm$\,0.3 & \textbf{34k} \\
+\midrule
+\multicolumn{4}{l}{\footnotesize $^{\mathrm{b}}$supervised DA (target stats at train). $^{\mathrm{f}}$as reproduced by CTNet \cite{zhao2024ctnet}.}\\
+\multicolumn{4}{l}{\footnotesize NR: not reported. Ours: mean $\pm$ std.}\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Ablation studies}\label{sec:abl}
+Fig.~\ref{fig:ablation} and Table~\ref{tab:main} carry the full alignment$\times$adaptation matrix. The two interventions act on different things. Alignment is a fixed whitening applied before training, while IM-TTA is a small per-subject correction applied after it. Whatever shift one misses the other can still reach, so the combined gain (7.8) exceeds either lever alone (4.4--4.6, 6.2) but not their sum.
+
+ \emph{Decomposing the test-time gain:} Switching BN to target-batch statistics requires no gradient steps, so we evaluate a reset-only arm (AdaBN-style \cite{li2016adabn}, and matching BN statistics is itself an established source-free route \cite{ishii2021source}), in which the frozen model is scored with BN re-estimated on the target. On the RA-aligned LOSO models, no adaptation reaches 63.3\%, the reset alone 66.2\%, and full IM-TTA 67.3\%: re-estimated statistics close much of the gap that adaptation addresses, though the exact share is indicative rather than settled. The objective decides the rest. Tent receives the same statistics switch and gains essentially nothing (63.5\%), so it is the diversity term that converts the reset into a further 1.1-point gain. The collapse analysis below explains why.
+
+The diversity term carries the test-time step, and Fig.~\ref{fig:ablation} shows an asymmetry that the totals hide. On the unaligned arm Tent helps ($+1.1$). On the aligned arms it is at or below no adaptation, 64.1 versus 65.0 on EA and 64.2 versus 64.7 on RA, both within one std, so this remains descriptive. The aligned model is confident, and sharpening confident but partly wrong predictions drives them onto single classes. That is the collapse mechanism examined next.
+
+\subsection{The collapse mechanism}
+\looseness=-1 Fig.~\ref{fig:collapse} makes the mechanism visible: for the hardest subject (S2) and a mid-difficulty case (S4), the same RA-trained model is adapted twice, with Tent and with IM-TTA, while the predicted-class histogram is traced over the five steps (45 batch passes). On S2, Tent drives 67\% of predictions onto a single class and accuracy falls from 43.2\% to 41.1\%; with the diversity term the class share never exceeds 0.38 and accuracy rises to 48.1\%. S4 shows the same pattern (Tent: 0.56 share, +3 points; IM-TTA: 0.38, +9); over all nine subjects the largest class share is 0.67 under Tent and never exceeds 0.39 under IM-TTA. The marginal-entropy term is a label-free prior that the batch should not become a single class, which holds the adaptation steady where entropy-only adaptation unravels.
+
+\begin{figure}[tb]
+\centerline{\includegraphics[width=0.97\columnwidth]{fig_persubject.pdf}}
+\caption{Per-subject IV-2a LOSO accuracy, RA versus RA + IM-TTA. Adaptation helps 8 of 9 subjects over both no adaptation ($p{=}0.010$) and Tent ($p{=}0.004$); the exception (S3) is near the dataset ceiling.}
+\label{fig:persubject}
+\end{figure}
+
+\begin{figure}[tb]
+\centerline{\includegraphics[width=0.97\columnwidth]{fig_sweep.pdf}}
+\caption{TTA hyperparameter sweeps on RA-aligned IV-2a LOSO models (single seed; each subject's trained model reused across settings). (a)~Accuracy versus adaptation steps, saturating by ten steps. (b)~Accuracy versus diversity weight $\lambda$: monotone from Tent ($\lambda{=}0$, level with no TTA) toward the plateau.}
+\label{fig:sweep}
+\end{figure}
+
+\emph{Per subject:} Fig.~\ref{fig:persubject} breaks the result down: IM-TTA improves 8 of 9 subjects over RA alone (paired $t(8){=}3.41$, $p{=}0.010$, Cohen's $d{=}1.14$) and 9 of 9 over Tent ($t(8){=}3.95$, $p{=}0.004$; on seed 42 alone S9 ties exactly). The gains land on the mid-difficulty subjects, with S4 and S5 each gaining 7.8 points. S3 (85\%) has no room left, and S2 (47\%, the floor of the dataset) offers an unsupervised objective nothing to sharpen toward. Tent, by contrast, damages S2 further.
+
+\emph{Adaptation hyperparameters:} \looseness=-1 Fig.~\ref{fig:sweep} sweeps both hyperparameters, fixed a priori (five steps, $\lambda{=}1$ following SHOT) and checked on a separate single-seed run reusing each subject's trained model; its numbers sit about two standard deviations below the main table. Both responses are monotone and saturating: accuracy reaches 67.3\% at five steps and 68.1\% at twenty, and the diversity weight climbs from Tent ($\lambda{=}0$, 63.5\%) through 65.5\% at 0.5 to 67.7\% at 2.
+
+\emph{Deployment cost:} The forward pass costs 27.8 million multiply-accumulates per trial and runs in 0.24\,ms on an RTX PRO 6000 GPU and 1.0\,ms on one CPU thread. The model stores 136.5\,kB in fp32. This is workstation hardware; the measurement only shows that latency is not the binding constraint. The five-step adaptation over a 576-trial session takes 0.63\,s on GPU (no energy or on-device figures). T-TIME multiplies inference by its ensemble size and BFT by its transformation count, while the single-model budget keeps the pipeline single-pass.
+
+\section{Discussion}\label{sec:disc}
+\looseness=-1 The method layers three known ingredients into a compact adaptation regime: covariance alignment \cite{he2019transfer,zanini2018riemannian}, a compact EEGNet-style backbone \cite{lawhern2016eegnet}, and SHOT's objective \cite{liang2020we} applied Tent-style to the BN affine parameters. The study's value lies in the controlled characterization. A unified normalization pipeline isolates the alignment factor, the alignment$\times$adaptation matrix shows that the two levers overlap, and the reset control splits the test-time gain into its parts. The collapse traces explain the Tent failure, and the IV-2b replication maps where the recipe stops working. Against stronger numbers, the exchange is what each method is allowed to see: RMETNet reads target statistics during source training, and ours is transductive and label-free. Under protocol A the 34k backbone is below CTNet and MSCARNet. Against CTNet the parameter counts are comparable, so the gap plausibly lies in the training recipe.
+
+\looseness=-1 The IV-2b results sharpen the boundary. The test-time step replicates cross-subject, gaining 2.2 to 2.7 points on every arm. Alignment does not replicate, most plausibly because whitening consumes all of the spatial degrees of freedom in the 3-channel montage. Within-subject the method is neutral at an 85\% ceiling. Across both datasets, the component that transfers is the test-time correction. The front end does not.
+
+\looseness=-1 The method has clear limits. It cannot rescue a subject the source model has fundamentally misjudged (S2). The adaptation is also offline and transductive, since the alignment reference and the BN statistics read the target session as well. The diversity term encodes a uniform class prior. That prior is correct by construction on the balanced cue-based sessions used here, but wrong under a skewed intent distribution, which is the label-shift setting SPDIM targets. Both datasets are 2008-era gel-electrode recordings, so dry electrodes, artifacts, and within-session drift remain untested. An online, streaming variant is the most pressing extension, and the small budget makes it plausible.
+
+\balance
+\section{Conclusion}
+We presented a label-free alternative to calibration for motor-imagery decoding: covariance alignment, a 34k-parameter backbone, and test-time adaptation of the 176 batch-normalization parameters. None of these pieces is new on its own. What we contribute is the regime, together with a careful account of it. We show which part of the cross-subject gap each piece closes, why entropy minimization alone fails on hard subjects, where the recipe stops working, and what it costs to run. Across both datasets, the component that transfers is the test-time correction. The alignment front end does not. Two limitations frame the next step. A subject the source model has fundamentally misjudged cannot be rescued, and adaptation needs one stored unlabelled session before its first output. Because the adapted budget is so small, an online streaming variant looks within reach: a decoder that adapts itself while a new user wears the headset.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

@@ -15,7 +15,18 @@ from dataset import (
     prepare_subject_data_cv,
     prepare_loso_data,
     prepare_pretrain_data,
+    within_val_global_mask,
 )
+
+
+def _pretrain_cache_key(cfg, n_excluded):
+    """Short hash of every preprocessing/training setting that affects the
+    pretrained checkpoint, so a change in any of them can never silently reuse
+    a stale cache file (previously guarded only by --clean)."""
+    import hashlib
+    key = (f"{cfg.dataset}|{cfg.model}|{cfg.align}|valfrac{cfg.val_frac}|seed{cfg.seed}|"
+           f"band{cfg.fmin}-{cfg.fmax}|epochs{cfg.pretrain_epochs}|excl{n_excluded}")
+    return hashlib.sha1(key.encode()).hexdigest()[:8]
 from train import train_model, pretrain_model
 
 
@@ -50,7 +61,10 @@ def assert_no_leakage(X_train, X_val, X_test, y_train, y_val, y_test):
 
 def _fit(X_train, y_train, X_val, y_val, X_test, y_test, model_class, device,
          pretrained_state, expand=1, refit=False, epochs=EPOCHS, patience=PATIENCE, seed=SEED,
-         tta_steps=0, tta_div=1.0, n_classes=4, n_channels=22, num_workers=0):
+         tta_steps=0, tta_lr=1e-3, tta_div=1.0, n_classes=4, n_channels=22, num_workers=0):
+    if refit and tta_steps > 0:
+        raise ValueError("--refit skips the TTA stage (refit returns before adaptation); "
+                         "combine --refit with --tta_steps 0, or drop --refit.")
     return train_model(
         X_train, y_train, X_val, y_val, X_test, y_test,
         model_class=model_class,
@@ -69,6 +83,7 @@ def _fit(X_train, y_train, X_val, y_val, X_test, y_test, model_class, device,
         expand=expand,
         refit=refit,
         tta_steps=tta_steps,
+        tta_lr=tta_lr,
         tta_div=tta_div,
         n_classes=n_classes,
         n_channels=n_channels,
@@ -76,7 +91,45 @@ def _fit(X_train, y_train, X_val, y_val, X_test, y_test, model_class, device,
     )
 
 
-def _summarize(results, label, model_name, out_path):
+def _save_config(out_path, cfg, extra=None):
+    """Write the run configuration next to a results CSV (reproducibility record).
+
+    Stored keys cover every CLI/material setting plus the git hash, so a CSV can
+    always be traced back to the exact code and invocation that produced it.
+    """
+    import hashlib
+    import json
+    import time
+    record = {
+        'model': cfg.model, 'dataset': cfg.dataset, 'protocol': cfg.protocol,
+        'align': cfg.align, 'tta_steps': cfg.tta_steps, 'tta_lr': cfg.tta_lr,
+        'tta_div': cfg.tta_div, 'seed': cfg.seed,
+        'fmin': cfg.fmin, 'fmax': cfg.fmax,
+        'val_frac': cfg.val_frac, 'refit': cfg.refit,
+        'aug_expand': cfg.aug_expand, 'pretrain_epochs': cfg.pretrain_epochs,
+        'epochs': cfg.epochs, 'patience': cfg.patience,
+        'num_workers': cfg.num_workers, 'subjects': cfg.subjects,
+        'tag': cfg.tag, 'timestamp': time.strftime('%Y-%m-%dT%H:%M:%S'),
+    }
+    if extra:
+        record.update(extra)
+    try:
+        record['git_hash'] = hashlib.sha1().hexdigest()  # placeholder if git missing
+        import subprocess
+        record['git_hash'] = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+        ).stdout.strip() or record['git_hash']
+    except Exception:
+        pass
+    cfg_path = os.path.splitext(out_path)[0] + '_config.json'
+    with open(cfg_path, 'w') as f:
+        json.dump(record, f, indent=1)
+    print(f"    config -> {cfg_path}")
+    return cfg_path
+
+
+def _summarize(results, label, model_name, out_path, cfg=None, extra_config=None):
     df = pd.DataFrame(results)
     df.to_csv(out_path, index=False)
     avg, std = df['test_acc'].mean(), df['test_acc'].std()
@@ -86,6 +139,8 @@ def _summarize(results, label, model_name, out_path):
     print(df.to_string(index=False))
     print(f"\n{label} Mean Accuracy: {avg:.4f} +/- {std:.4f} ({avg*100:.2f}%)")
     print(f"    saved -> {out_path}")
+    if cfg is not None:
+        _save_config(out_path, cfg, extra=extra_config)
     return avg
 
 
@@ -97,15 +152,28 @@ def run_within(X, y, meta, model_class, model_name, device, script_dir, cfg):
     pure=True (subject-dependent, protocol A): no cross-subject pretraining — train
     from scratch on the target subject's session 1 only, test on session 2.
     """
+    subjects = cfg.subject_list or sorted(int(s) for s in np.unique(meta['subject']))
     if cfg.pure:
         pretrained_state = None
         print(f"\n[within-pure] Subject-dependent (no cross-subject pretraining) "
               f"{model_class.__name__}, align={cfg.align}, tta_steps={cfg.tta_steps}")
     else:
-        pretrained_path = os.path.join(script_dir, 'models',
-                                       f'pretrained_{cfg.dataset}_{model_name}_{cfg.align}_s{cfg.seed}{cfg.tagsuffix}.pt')
-        print(f"\n[within] Pretraining {model_class.__name__} on session 1 of all subjects...")
-        X_pretrain, y_pretrain = prepare_pretrain_data(X, y, meta, align=cfg.align)
+        # The fine-tuning validation split is carved from session 1, so those
+        # trials must NOT be in the pretraining pool (previously they were, making
+        # val accuracy/early-stopping meaningless for this protocol). The exclusion
+        # is part of the cache key, so stale pre-exclusion checkpoints are never
+        # silently reused.
+        val_mask = within_val_global_mask(X, y, meta, subjects, val_frac=cfg.val_frac,
+                                          seed=cfg.seed,
+                                          n_test_sessions=cfg.n_test_sessions)
+        cache_key = _pretrain_cache_key(cfg, int(val_mask.sum()))
+        pretrained_path = os.path.join(
+            script_dir, 'models',
+            f'pretrained_{cfg.dataset}_{model_name}_{cfg.align}_s{cfg.seed}{cfg.tagsuffix}_{cache_key}.pt')
+        print(f"\n[within] Pretraining {model_class.__name__} on session 1 of all subjects "
+              f"(excluding {int(val_mask.sum())} fine-tune val trials)...")
+        X_pretrain, y_pretrain = prepare_pretrain_data(X, y, meta, align=cfg.align,
+                                                      exclude_mask=val_mask)
         if os.path.exists(pretrained_path) and not cfg.clean:
             print(f"    Loading existing pretrained model: {pretrained_path}")
             pretrained_state = torch.load(pretrained_path, map_location=device, weights_only=True)
@@ -121,7 +189,6 @@ def run_within(X, y, meta, model_class, model_name, device, script_dir, cfg):
     mode = 'within-pure' if cfg.pure else 'within'
     print(f"\n[{mode}] Fine-tuning {model_class.__name__} per subject "
           f"(val_frac={cfg.val_frac}, expand={cfg.aug_expand}, refit={cfg.refit})...")
-    subjects = cfg.subject_list or sorted(int(s) for s in np.unique(meta['subject']))
     out_path = os.path.join(script_dir,
                             f'results_{mode}_honest_{cfg.dataset}_{model_name}{cfg.tagsuffix}.csv')
     results = []
@@ -135,14 +202,14 @@ def run_within(X, y, meta, model_class, model_name, device, script_dir, cfg):
         test_acc = _fit(X_tr, y_tr, X_va, y_va, X_te, y_te, model_class, device,
                         pretrained_state, expand=cfg.aug_expand, refit=cfg.refit,
                         epochs=cfg.epochs, patience=cfg.patience, seed=cfg.seed,
-                        tta_steps=cfg.tta_steps, tta_div=cfg.tta_div,
+                        tta_steps=cfg.tta_steps, tta_lr=cfg.tta_lr, tta_div=cfg.tta_div,
                         n_classes=cfg.n_classes, n_channels=cfg.n_channels,
                         num_workers=cfg.num_workers)
         results.append({'subject': subject, 'test_acc': test_acc, 'model': model_class.__name__})
         df = pd.DataFrame(results)
         df.to_csv(out_path, index=False)
         print(f"    [{mode}] Running mean: {df['test_acc'].mean()*100:.2f}% ({len(df)}/{len(subjects)})")
-    return _summarize(results, f'{mode.upper()} {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path)
+    return _summarize(results, f'{mode.upper()} {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path, cfg)
 
 
 def run_within_cv(X, y, meta, model_class, model_name, device, script_dir, cfg):
@@ -166,7 +233,7 @@ def run_within_cv(X, y, meta, model_class, model_name, device, script_dir, cfg):
             acc = _fit(X_tr, y_tr, X_va, y_va, X_te, y_te, model_class, device,
                        pretrained_state=None, expand=cfg.aug_expand, refit=cfg.refit,
                        epochs=cfg.epochs, patience=cfg.patience, seed=cfg.seed,
-                       tta_steps=cfg.tta_steps, tta_div=cfg.tta_div,
+                       tta_steps=cfg.tta_steps, tta_lr=cfg.tta_lr, tta_div=cfg.tta_div,
                        n_classes=cfg.n_classes, n_channels=cfg.n_channels,
                        num_workers=cfg.num_workers)
             fold_accs.append(acc)
@@ -176,7 +243,7 @@ def run_within_cv(X, y, meta, model_class, model_name, device, script_dir, cfg):
         df.to_csv(out_path, index=False)
         print(f"    [within_cv] Subject {subject}: {subj_acc*100:.2f}% | running mean "
               f"{df['test_acc'].mean()*100:.2f}% ({len(df)}/{len(subjects)})")
-    return _summarize(results, f'WITHIN-CV {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path)
+    return _summarize(results, f'WITHIN-CV {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path, cfg)
 
 
 def run_loso(X, y, meta, model_class, model_name, device, script_dir, cfg):
@@ -186,22 +253,29 @@ def run_loso(X, y, meta, model_class, model_name, device, script_dir, cfg):
     out_path = os.path.join(script_dir, f'results_loso_{cfg.dataset}_{model_name}{cfg.tagsuffix}.csv')
     results = []
     for subject in subjects:
+        # Optional faithful variant: validate on one held-out source subject
+        # (deterministic rotation) instead of a random pooled 10%.
+        val_subject = None
+        if getattr(cfg, 'loso_val_source_subject', False):
+            others = [s for s in subjects if s != subject]
+            val_subject = others[subjects.index(subject) % len(others)]
         X_tr, X_va, X_te, y_tr, y_va, y_te = prepare_loso_data(X, y, meta, subject,
                                                                val_frac=0.1, seed=cfg.seed,
-                                                               align=cfg.align)
+                                                               align=cfg.align,
+                                                               val_subject=val_subject)
         assert_no_leakage(X_tr, X_va, X_te, y_tr, y_va, y_te)
         print(f"      Train: {X_tr.shape}, Val: {X_va.shape}, Test: {X_te.shape}")
         test_acc = _fit(X_tr, y_tr, X_va, y_va, X_te, y_te, model_class, device,
                         pretrained_state=None, expand=cfg.aug_expand, refit=cfg.refit,
                         epochs=cfg.epochs, patience=cfg.patience, seed=cfg.seed,
-                        tta_steps=cfg.tta_steps, tta_div=cfg.tta_div,
+                        tta_steps=cfg.tta_steps, tta_lr=cfg.tta_lr, tta_div=cfg.tta_div,
                         n_classes=cfg.n_classes, n_channels=cfg.n_channels,
                         num_workers=cfg.num_workers)
         results.append({'subject': subject, 'test_acc': test_acc, 'model': model_class.__name__})
         df = pd.DataFrame(results)
         df.to_csv(out_path, index=False)
         print(f"    [loso] Running mean: {df['test_acc'].mean()*100:.2f}% ({len(df)}/{len(subjects)})")
-    return _summarize(results, f'CROSS-SUBJECT LOSO {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path)
+    return _summarize(results, f'CROSS-SUBJECT LOSO {cfg.dataset}{cfg.tagsuffix}', model_class.__name__, out_path, cfg)
 
 
 def main():
@@ -230,8 +304,10 @@ def main():
                              'Required after any preprocessing change.')
     parser.add_argument('--seed', type=int, default=SEED, help='Random seed (vary for multi-seed runs)')
     parser.add_argument('--tta_steps', type=int, default=0,
-                        help='Test-time adaptation: entropy-min BN-affine passes over the '
-                             'unlabelled test subject (Tent, label-free). 0=off')
+                        help='Test-time adaptation: FULL PASSES over the unlabelled test '
+                             'subject (IM-TTA, label-free). Steps*B batches gradient updates. 0=off')
+    parser.add_argument('--tta_lr', type=float, default=1e-3,
+                        help='Adam learning rate for the TTA BN-affine update')
     parser.add_argument('--tta_div', type=float, default=1.0,
                         help='Diversity (marginal-entropy) weight in TTA loss. '
                              '1.0=IM/SHOT, 0.0=plain Tent (ablation)')
@@ -242,7 +318,19 @@ def main():
     parser.add_argument('--epochs', type=int, default=EPOCHS, help='Fine-tune epochs')
     parser.add_argument('--patience', type=int, default=PATIENCE, help='Early-stop patience')
     parser.add_argument('--num_workers', type=int, default=2,
-                        help='DataLoader workers for the augmented train loader')
+                        help='DataLoader workers for the augmented train loader. NOTE: changing '
+                             'this changes the augmentation RNG stream, so results can differ '
+                             'across num_workers values even at a fixed --seed.')
+    parser.add_argument('--out_dir', type=str, default='',
+                        help='Directory for result CSVs (+ *_config.json) and the models/ '
+                             'pretrain cache. Empty = the script directory.')
+    parser.add_argument('--deterministic', action='store_true',
+                        help='Set cudnn deterministic + benchmark off for closer cross-machine '
+                             'reproducibility (slower; augmentation still varies with --num_workers).')
+    parser.add_argument('--loso_val_source_subject', action='store_true',
+                        help='Validate LOSO on one held-out SOURCE subject instead of a random '
+                             '10%% of pooled source trials (more faithful cross-subject model '
+                             'selection; rotates deterministically with the test subject).')
     args = parser.parse_args()
     args.tagsuffix = f'_{args.tag}' if args.tag else ''
     args.subject_list = [int(s) for s in args.subjects.split(',') if s.strip()] if args.subjects else None
@@ -251,6 +339,10 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    if args.deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        print("Deterministic cuDNN enabled (benchmark off)")
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
@@ -258,6 +350,10 @@ def main():
         print(f"  GPU: {torch.cuda.get_device_name(0)}")
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
+    if args.out_dir:
+        script_dir = os.path.abspath(args.out_dir)
+        os.makedirs(script_dir, exist_ok=True)
+        os.makedirs(os.path.join(script_dir, 'models'), exist_ok=True)
 
     print(f"\nLoading dataset '{args.dataset}' (MOABB)...")
     X, y, meta, n_classes, n_channels = load_dataset(args.dataset, fmin=args.fmin, fmax=args.fmax)

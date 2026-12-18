@@ -7,18 +7,23 @@ never drift apart: this script is the single source of truth for every number
 that appears in the manuscript.
 
 Usage:
-    python make_tables.py [--results-dir .] [--spec specs/v2.json] [--out-dir tables]
+    python make_tables.py [--results-dir results-marimo] [--spec specs/v2.json]
+                          [--out-dir tables]
 
 The spec is a JSON list of run groups:
     [{"name": "LOSO RA + IM-TTA",
       "pattern": "results_loso_iv2a_unified_v2_ra_im_s*.csv",
       "protocol": "loso", "dataset": "iv2a", "align": "ra", "tta": "im"},
      ...]
+The shipped specs/v2.json lists every archived run group (24 groups: E1 + E2 +
+E3). IV-2b Tent groups are NOT in the spec yet — no Tent CSVs are archived
+(see run_e2e3.sh S5); add them once those runs land.
 
 Checks enforced (fail loudly, not silently):
   - every group in the spec resolves to >= 1 CSV
-  - all groups in the same table report the SAME number of seeds (consistency
-    complaint from the paper audit: mixed single-seed / 3-seed rows)
+  - all groups in the same paper table report the SAME number of seeds
+    (per-table check: LOSO / within / IV-2b tables are checked separately,
+    since the paper never mixes them)
   - LOSO groups have exactly one row per subject per seed
 """
 import argparse
@@ -119,10 +124,31 @@ def latex_main_table(agg, groups):
     return '\n'.join(lines)
 
 
+# Paper tables: group names per table, for the per-table seed-consistency check.
+TABLES = {
+    'loso_iv2a': [r'LOSO none', r'LOSO none + Tent', r'LOSO none + IM-TTA',
+                  r'LOSO EA', r'LOSO EA + Tent', r'LOSO EA + IM-TTA',
+                  r'LOSO RA', r'LOSO RA + Tent', r'LOSO RA + IM-TTA'],
+    'within_iv2a': [r'within-pure none', r'within-pure RA', r'within-pure RA + IM-TTA',
+                    r'within (transfer) none', r'within (transfer) RA',
+                    r'within (transfer) RA + IM-TTA'],
+    'iv2b_within': [r'IV-2b within none', r'IV-2b within RA', r'IV-2b within RA + IM-TTA'],
+    'iv2b_loso': [r'IV-2b LOSO none', r'IV-2b LOSO none + IM-TTA', r'IV-2b LOSO EA',
+                  r'IV-2b LOSO EA + IM-TTA', r'IV-2b LOSO RA', r'IV-2b LOSO RA + IM-TTA'],
+}
+
+
+def _default_spec_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, 'specs', 'v2.json')
+    return cand if os.path.exists(cand) else None
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--results-dir', default='.')
-    ap.add_argument('--spec', default=None, help='JSON spec file (list of groups)')
+    ap.add_argument('--results-dir', default='results-marimo')
+    ap.add_argument('--spec', default=None, help='JSON spec file (list of groups); '
+                    'defaults to specs/v2.json when present, else the built-in spec')
     ap.add_argument('--out-dir', default='tables')
     args = ap.parse_args()
 
@@ -130,7 +156,12 @@ def main():
         with open(args.spec) as f:
             groups = json.load(f)
     else:
-        groups = DEFAULT_SPEC
+        spec_path = _default_spec_path()
+        if spec_path is not None:
+            with open(spec_path) as f:
+                groups = json.load(f)
+        else:
+            groups = DEFAULT_SPEC
 
     frames = [load_group(g, args.results_dir) for g in groups]
     manifest = pd.concat(frames, ignore_index=True)
@@ -146,8 +177,11 @@ def main():
     with open(os.path.join(args.out_dir, 'per_subject.json'), 'w') as f:
         json.dump({r['group']: r['per_subject'] for _, r in agg.iterrows()}, f, indent=1)
 
-    # consistency: all groups in one paper table share a seed policy
-    check_consistency(agg, [g['name'] for g in groups])
+    # consistency: all groups in the same paper table share a seed policy
+    # (checked per table, not globally — the manuscript never mixes tables).
+    present = set(agg['group'])
+    for table, names in TABLES.items():
+        check_consistency(agg, [n for n in names if n in present])
 
     print('\n=== aggregate (mean over seeds of mean over subjects) ===')
     with pd.option_context('display.width', 200):
@@ -185,10 +219,14 @@ DEFAULT_SPEC = [
     {'name': r'LOSO RA + IM-TTA', 'pattern': 'results_loso_iv2a_unified_v2_ra_im_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2a', 'align': 'ra', 'tta': 'im'},
     # E2 — IV-2a within-subject, both protocols
+    {'name': r'within-pure none', 'pattern': 'results_within-pure_honest_iv2a_unified_v2pure_none_off_s*.csv',
+     'protocol': 'within-pure', 'dataset': 'iv2a', 'align': 'none', 'tta': 'off'},
     {'name': r'within-pure RA', 'pattern': 'results_within-pure_honest_iv2a_unified_v2pure_ra_off_s*.csv',
      'protocol': 'within-pure', 'dataset': 'iv2a', 'align': 'ra', 'tta': 'off'},
     {'name': r'within-pure RA + IM-TTA', 'pattern': 'results_within-pure_honest_iv2a_unified_v2pure_ra_im_s*.csv',
      'protocol': 'within-pure', 'dataset': 'iv2a', 'align': 'ra', 'tta': 'im'},
+    {'name': r'within (transfer) none', 'pattern': 'results_within_honest_iv2a_unified_v2trans_none_off_s*.csv',
+     'protocol': 'within-transfer', 'dataset': 'iv2a', 'align': 'none', 'tta': 'off'},
     {'name': r'within (transfer) RA', 'pattern': 'results_within_honest_iv2a_unified_v2trans_ra_off_s*.csv',
      'protocol': 'within-transfer', 'dataset': 'iv2a', 'align': 'ra', 'tta': 'off'},
     {'name': r'within (transfer) RA + IM-TTA', 'pattern': 'results_within_honest_iv2a_unified_v2trans_ra_im_s*.csv',
@@ -202,6 +240,12 @@ DEFAULT_SPEC = [
      'protocol': 'within-transfer', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'im'},
     {'name': r'IV-2b LOSO none', 'pattern': 'results_loso_iv2b_unified_v2b_loso_none_off_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'none', 'tta': 'off'},
+    {'name': r'IV-2b LOSO none + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_none_im_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'none', 'tta': 'im'},
+    {'name': r'IV-2b LOSO EA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ea_off_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ea', 'tta': 'off'},
+    {'name': r'IV-2b LOSO EA + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ea_im_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ea', 'tta': 'im'},
     {'name': r'IV-2b LOSO RA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ra_off_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'off'},
     {'name': r'IV-2b LOSO RA + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ra_im_s*.csv',

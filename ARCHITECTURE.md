@@ -43,7 +43,9 @@ Where the reference is fit (always label-free):
   session-2 (test) reference fit on its own trials.
 - **Cross-subject (LOSO)**: each subject whitened by its own reference (its centroid → identity).
 
-Effect (measured): within-subject **+7 pp** (75.6 → 82.7); cross-subject **+5.5 pp** (59.1 → 64.6).
+Effect (measured, seed-matched 3-seed means): within-subject transfer **+3.7 pp**
+(76.4 → 80.1); cross-subject **+4.4 pp** (60.3 → 64.7). Older single-seed snapshots
+quoted +7 pp / +5.5 pp and are superseded (see RESULTS.md).
 Alignment is the single largest lever and the foundation the rest builds on.
 
 ---
@@ -69,8 +71,11 @@ the classical recipe, now learned end-to-end. Training: AdamW, OneCycleLR, label
 MixUp, S&R + signal-space augmentation, checkpoint/early-stop on a held-out validation split,
 test scored once at the end.
 
-Cross-subject supervised pretraining (session 1 of all subjects) initialises the within-subject
-fine-tuning; for LOSO the model is trained from scratch on the 8 source subjects.
+Cross-subject supervised pretraining (session 1 of all subjects, excluding each subject's
+own fine-tuning validation trials — see `within_val_global_mask` in `dataset.py`) initialises
+the within-subject fine-tuning; for LOSO the model is trained from scratch on the 8 source
+subjects. `steps` in `tent_adapt`/CLI counts FULL passes over the target session
+(steps × batches gradient updates, e.g. 5 steps ≈ 45 updates at batch 64).
 
 ---
 
@@ -97,11 +102,11 @@ subjects — predictions pile onto one class (confirmation bias), and the gain v
 term **maximises the batch marginal entropy**, forbidding collapse to a single class. The
 `--tta_div` weight toggles it; the ablation is decisive:
 
-| TTA on aligned EEGNet | LOSO acc |
+| TTA on aligned EEGNet | LOSO acc (3-seed means) |
 |---|---|
-| no TTA | 64.6 |
-| plain Tent (entropy only, div=0) | 64.5  ← no gain (collapse) |
-| **IM-TTA (entropy + diversity, div=1)** | **66.7** |
+| no TTA | 65.0 |
+| plain Tent (entropy only, div=0) | 64.1  ← no gain (collapse) |
+| **IM-TTA (entropy + diversity, div=1)** | **68.2** |
 
 Cost: a few gradient steps on a handful of BN parameters; one forward model at test time
 (no ensembling). Helps **8/9** subjects.
@@ -112,13 +117,13 @@ Cost: a few gradient steps on a handful of BN parameters; one forward model at t
 
 One unified pipeline — **RA-align → UnifiedEEGNet → IM-TTA** — is best on both protocols.
 
-**Within-subject** (per subject): RA-align → pretrained UnifiedEEGNet → fine-tune (val-selected) →
-IM-TTA on session-2 unlabelled trials → single test eval. **84.88% ± 0.83** (3 seeds).
-(EA alignment without TTA gives 82.7; IM-TTA adds +3.0.)
+**Within-subject, transfer-assisted (protocol B)**: RA-align → pretrained UnifiedEEGNet →
+fine-tune (val-selected) → IM-TTA on session-2 unlabelled trials → single test eval.
+**83.5% ± 1.1** (3 seeds). The subject-dependent protocol-A number is 76.9.
 
 **Cross-subject (LOSO)**: RA-align all subjects → train UnifiedEEGNet on 8 source subjects
 (val-selected) → IM-TTA on the held-out subject's unlabelled trials → single test eval.
-**67.8% ± 0.4** (3 seeds); baseline → here = **+8.7 pp** (59.1 → 67.8).
+**68.1% ± 0.3** (3 seeds); baseline → here = **+7.8 pp** (60.3 → 68.1).
 
 ---
 
@@ -133,7 +138,8 @@ IM-TTA on session-2 unlabelled trials → single test eval. **84.88% ± 0.83** (
   cross-subject motor-imagery BCI, **(b)** combined with Euclidean/Riemannian alignment as a two-stage
   align-then-adapt pipeline, and **(c)** the empirical finding that the anti-collapse diversity term
   is *necessary* for hard MI subjects (plain Tent gives no gain), with a full align×TTA ablation
-  showing the two stages are complementary (+5.7 align, +6.4 TTA-alone, +8.7 combined).
+  showing the two stages overlap but stack (+4.4 align, +6.2 TTA-alone, +7.8 combined;
+  subadditive, each fixing part of what the other would fix).
 
 In short, an applied/methods contribution — a new combination plus a mechanism finding for this
 domain, rather than a brand-new optimisation objective. See `RESULTS.md` for the tables and the

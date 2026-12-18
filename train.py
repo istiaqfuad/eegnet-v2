@@ -146,6 +146,10 @@ def _build_optim_sched(model, lr, weight_decay, max_lr, n_epochs, steps_per_epoc
 def tent_adapt(model, loader, device, steps=1, lr=1e-3, div_weight=1.0, log_history=False):
     """Label-free source-free test-time adaptation via Information Maximization (SHOT-style).
 
+    `steps` counts FULL PASSES over `loader`: with B batches per pass this is
+    steps*B gradient updates (e.g. steps=5 over a 576-trial session at batch 64
+    is ~45 updates). The CLI `--tta_steps` uses these same units.
+
     Adapts ONLY the BatchNorm affine params (gamma, beta) on the target subject's
     UNLABELLED trials; BN uses batch statistics. The loss is
         L = E[H(p)]  -  div_weight * H(E[p])
@@ -300,7 +304,9 @@ def train_model(X_train, y_train, X_val, y_val, X_test, y_test, model_class, dev
 
     model = model_class(n_classes=n_classes, n_channels=n_channels).to(device)
     if pretrained_state is not None:
-        model.load_state_dict(pretrained_state, strict=False)
+        # strict: a shape mismatch means the checkpoint came from a different
+        # architecture/preprocessing and must fail loudly, not half-load.
+        model.load_state_dict(pretrained_state, strict=True)
         print(f"      Loaded pretrained weights (seed {seed})", flush=True)
 
     ema = ModelEma(model, decay=ema_decay) if use_ema else None
@@ -342,7 +348,7 @@ def train_model(X_train, y_train, X_val, y_val, X_test, y_test, model_class, dev
         np.random.seed(seed)
         rmodel = model_class(n_classes=n_classes, n_channels=n_channels).to(device)
         if pretrained_state is not None:
-            rmodel.load_state_dict(pretrained_state, strict=False)
+            rmodel.load_state_dict(pretrained_state, strict=True)
         rcrit = FocalLoss(gamma=2.0) if use_focal_loss else nn.CrossEntropyLoss(label_smoothing=label_smoothing)
         ropt, rsched = _build_optim_sched(rmodel, lr, weight_decay, max_lr, n_ep, len(refit_loader))
         for _ in range(n_ep):
