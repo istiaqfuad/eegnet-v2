@@ -93,6 +93,21 @@ def test_pretrain_excludes_val_mask():
         prepare_pretrain_data(X, y, meta, exclude_mask=np.ones(5, bool))
 
 
+def test_pretrain_exclusion_with_multisession_train():
+    # Fine-tuning trains on sessions 1-2 (n_test_sessions=1 of 3) so the val
+    # mask spans sessions 1 AND 2, but the pretrain pool is session-1-only.
+    # The mask must be intersected with the pool, not rejected (GPU smoke
+    # caught an over-strict assert here on IV-2b).
+    X, y, meta = _toy(sessions=(1, 2, 3))
+    mask = within_val_global_mask(X, y, meta, [1, 2, 3], val_frac=0.25,
+                                  seed=7, n_test_sessions=1)
+    s1 = meta['session'].values == 1
+    assert mask.sum() > (mask & s1).sum()  # mask genuinely spans sessions 2-3
+    Xp, yp = prepare_pretrain_data(X, y, meta, align='none',
+                                   exclude_mask=mask)
+    assert len(yp) == s1.sum() - (mask & s1).sum()
+
+
 def test_splits_deterministic_same_seed():
     X, y, meta = _toy()
     a = prepare_loso_data(X, y, meta, 2, seed=11, align='ea')[:3]

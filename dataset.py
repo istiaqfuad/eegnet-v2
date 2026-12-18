@@ -349,7 +349,10 @@ def prepare_pretrain_data(X, y, meta, align='none', exclude_mask=None):
     exclude_mask: optional global boolean mask (e.g. from
     `within_val_global_mask`) of trials to drop from the pool BEFORE whitening.
     The transfer protocol uses it to keep fine-tuning validation trials out of
-    pretraining.
+    pretraining. Only the masked trials that actually fall in session 1 matter
+    (the pool is session-1-only while fine-tuning trains on all earlier
+    sessions), so the mask is intersected with the pool rather than required
+    to be a subset of it.
     """
     sessions = meta['session'].values
     s1 = sorted(np.unique(sessions))[0]
@@ -357,8 +360,6 @@ def prepare_pretrain_data(X, y, meta, align='none', exclude_mask=None):
     if exclude_mask is not None:
         exclude_mask = np.asarray(exclude_mask, dtype=bool)
         assert len(exclude_mask) == len(y), "exclude_mask length mismatch"
-        assert not np.any(exclude_mask & ~session_1_mask), \
-            "exclude_mask must only cover session-1 trials"
         keep = session_1_mask & ~exclude_mask
     else:
         keep = session_1_mask
