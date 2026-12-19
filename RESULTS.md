@@ -46,8 +46,11 @@ IV-2b = train sessions 1–3 / test sessions 4–5. LOSO = leave-one-subject-out
 (All 3-seed means, v2 archive `results-marimo/`.) **IM-TTA's gain is consistent cross-subject**
 (LOSO: IV-2a +3.4, IV-2b +2.2 over RA) and dataset-dependent within-subject (helps IV-2a +3.3,
 neutral on IV-2b 2-class where RA-alone 85.4 ties). Alignment helps IV-2a everywhere but
-slightly hurts IV-2b LOSO (77.2 unaligned vs 76.6 aligned). IV-2b is 2-class/3-ch
-(chance 50%); IV-2a is 4-class/22-ch (chance 25%). Sources: `results-marimo/results_*_iv2b_*`.
+slightly hurts IV-2b LOSO (77.2 unaligned vs 76.6 aligned). IV-2b Tent (entropy-only, full
+9-subject × 3-seed GPU grid): 77.9 ± 0.9 / 77.0 ± 0.4 / 77.2 ± 0.6 (none/EA/RA) —
+helps +0.6–0.8 over no-TTA without collapsing, with IM-TTA adding a further +1.5–2.1 beyond it.
+IV-2b is 2-class/3-ch (chance 50%); IV-2a is 4-class/22-ch (chance 25%).
+Sources: `results-marimo/results_*_iv2b_*`.
 
 ## 2. Within-subject (session-to-session)
 

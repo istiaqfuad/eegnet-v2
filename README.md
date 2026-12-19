@@ -41,8 +41,9 @@ Within-subject helps IV-2a and is neutral on IV-2b, where RA-alone (85.4) is bes
 alignment slightly hurts LOSO (77.2 unaligned vs 76.6 aligned on 3 channels). For
 context, recent within-subject IV-2a results: CTNet 82.5, MSCARNet 82.7,
 EEGEncoder 86.5 — subject-dependent numbers, comparable to our protocol-A 76.9, not
-to the transfer-assisted 83.5. IV-2b Tent (entropy-only) arms have no archived CSVs
-yet (see `run_e2e3.sh` S5); the paper's IV-2b Tent column is pending those runs.
+to the transfer-assisted 83.5. IV-2b Tent (entropy-only, full 9-subject × 3-seed GPU grid):
+77.9 ± 0.9 / 77.0 ± 0.4 / 77.2 ± 0.6 (none/EA/RA) — archived as
+`results-marimo/results_loso_iv2b_*_tent_s{42,1,2}.csv` and wired into `make_tables.py`.
 Full tables and ablations are in [RESULTS.md](RESULTS.md).
 
 ## How it works

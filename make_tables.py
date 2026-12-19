@@ -15,9 +15,8 @@ The spec is a JSON list of run groups:
       "pattern": "results_loso_iv2a_unified_v2_ra_im_s*.csv",
       "protocol": "loso", "dataset": "iv2a", "align": "ra", "tta": "im"},
      ...]
-The shipped specs/v2.json lists every archived run group (24 groups: E1 + E2 +
-E3). IV-2b Tent groups are NOT in the spec yet — no Tent CSVs are archived
-(see run_e2e3.sh S5); add them once those runs land.
+The shipped specs/v2.json lists every archived run group (27 groups: E1 + E2 +
+E3, including the IV-2b Tent arms from the GPU grid).
 
 Checks enforced (fail loudly, not silently):
   - every group in the spec resolves to >= 1 CSV
@@ -133,8 +132,9 @@ TABLES = {
                     r'within (transfer) none', r'within (transfer) RA',
                     r'within (transfer) RA + IM-TTA'],
     'iv2b_within': [r'IV-2b within none', r'IV-2b within RA', r'IV-2b within RA + IM-TTA'],
-    'iv2b_loso': [r'IV-2b LOSO none', r'IV-2b LOSO none + IM-TTA', r'IV-2b LOSO EA',
-                  r'IV-2b LOSO EA + IM-TTA', r'IV-2b LOSO RA', r'IV-2b LOSO RA + IM-TTA'],
+    'iv2b_loso': [r'IV-2b LOSO none', r'IV-2b LOSO none + Tent', r'IV-2b LOSO none + IM-TTA',
+                  r'IV-2b LOSO EA', r'IV-2b LOSO EA + Tent', r'IV-2b LOSO EA + IM-TTA',
+                  r'IV-2b LOSO RA', r'IV-2b LOSO RA + Tent', r'IV-2b LOSO RA + IM-TTA'],
 }
 
 
@@ -240,14 +240,20 @@ DEFAULT_SPEC = [
      'protocol': 'within-transfer', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'im'},
     {'name': r'IV-2b LOSO none', 'pattern': 'results_loso_iv2b_unified_v2b_loso_none_off_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'none', 'tta': 'off'},
+    {'name': r'IV-2b LOSO none + Tent', 'pattern': 'results_loso_iv2b_unified_v2b_loso_none_tent_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'none', 'tta': 'tent'},
     {'name': r'IV-2b LOSO none + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_none_im_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'none', 'tta': 'im'},
     {'name': r'IV-2b LOSO EA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ea_off_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ea', 'tta': 'off'},
+    {'name': r'IV-2b LOSO EA + Tent', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ea_tent_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ea', 'tta': 'tent'},
     {'name': r'IV-2b LOSO EA + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ea_im_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ea', 'tta': 'im'},
     {'name': r'IV-2b LOSO RA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ra_off_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'off'},
+    {'name': r'IV-2b LOSO RA + Tent', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ra_tent_s*.csv',
+     'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'tent'},
     {'name': r'IV-2b LOSO RA + IM-TTA', 'pattern': 'results_loso_iv2b_unified_v2b_loso_ra_im_s*.csv',
      'protocol': 'loso', 'dataset': 'iv2b', 'align': 'ra', 'tta': 'im'},
 ]
